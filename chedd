@@ -1,0 +1,2002 @@
+--!nocheck
+--[[
+    HAMZA MADE TS FOR FREE · v7
+    RoChess assist: Maia 3 + Stockfish + VortexBot + opening book
+    Arrows: App.board:setArrow("hint", Engine.algToIndex64(from), Engine.algToIndex64(to), Color3, alpha)
+    Move exec: App.commitMove(session, session.engine:moveFromUci(uci))
+    Hotkey: RightShift
+]]
+
+local Players            = game:GetService("Players")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+local HttpService        = game:GetService("HttpService")
+local UserInputService   = game:GetService("UserInputService")
+local SoundService       = game:GetService("SoundService")
+local TweenService       = game:GetService("TweenService")
+local RunService         = game:GetService("RunService")
+
+local LP        = Players.LocalPlayer
+local PlayerGui = LP and LP:WaitForChild("PlayerGui", 15)
+
+--=====================================================================
+-- CONFIG
+--=====================================================================
+local Config = {
+    Enabled          = true,
+    EngineMode       = "stockfish", -- "stockfish" | "maia3" | "vortex"
+    ShowHint         = true,
+    ShowSecond       = true,
+    ShowThird        = true,
+    ShowOppReply     = true,
+    ShowThreats      = true,
+    UseOverlayFallback = true,
+    ArrowColor       = Color3.fromRGB(0, 255, 255),
+    ArrowColor2      = Color3.fromRGB(255, 80, 200),
+    ArrowColor3      = Color3.fromRGB(255, 200, 40),
+    OppColor         = Color3.fromRGB(255, 80, 80),
+    ArrowAlpha       = 0.35,
+    AutoPlay         = false,
+    AnalyzeOppTurn   = false,
+    BookEnabled      = true,
+    Sounds           = true,
+    EvalBar          = true,
+    MinDelay         = 0.35,
+    MaxDelay         = 1.10,
+    StockfishElo     = 2800,
+    MaiaElo          = 1800,
+    VortexRating     = 3200,
+    VortexDepth      = 30,
+    VortexNoise      = 0,
+    VortexBlunder    = 0,
+    ThinkTime        = 0.55,
+    Compact          = false,
+}
+
+local ARROW_KEYS = {
+    best   = "hint",
+    second = "hint2",
+    third  = "hint3",
+    opp    = "hintOpp",
+    threat = "hintThreat",
+}
+local PROMO_ID = { q = 5, r = 4, b = 3, n = 2 }
+
+local MAIA_URL = "https://anandu467-maia3-chess-api.hf.space"
+local MAIA_KEY = "sk-maia3-2026"
+
+local State = {
+    App        = nil,
+    Engine     = nil,
+    VortexBot  = nil,
+    session    = nil,
+    fen        = nil,
+    lastFen    = nil,
+    best       = nil,
+    analyzing  = nil,
+    gen        = 0,
+    autoBusy   = false,
+    threats    = nil,
+    threatsFen = nil,
+    status     = {},
+    updateStatus = nil,
+    evalBar    = nil,
+    moveHistory = {},
+    overlayArrows = {},
+    guiRefs    = {},
+    loadingDone = false,
+    maiaOnline = nil,
+    maiaMeta   = nil,
+}
+
+--=====================================================================
+-- CLEANUP
+--=====================================================================
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+if type(genv.__HamzaCleanup) == "function" then
+    pcall(genv.__HamzaCleanup)
+end
+
+local liveConns = {}
+local function bind(sig, fn)
+    local c = sig:Connect(fn)
+    liveConns[#liveConns + 1] = c
+    return c
+end
+
+--=====================================================================
+-- HTTP
+--=====================================================================
+local function httpRequest(opts)
+    local candidates = {
+        syn and syn.request,
+        http and http.request,
+        http_request,
+        request,
+    }
+    for _, fn in ipairs(candidates) do
+        if type(fn) == "function" then
+            local ok, res = pcall(fn, opts)
+            if ok and type(res) == "table" then return res end
+        end
+    end
+    return nil
+end
+
+local function responseBody(res)
+    if not res or res.Success == false then return nil end
+    if type(res.StatusCode) == "number" and res.StatusCode >= 400 then return nil end
+    return res.Body or res.body
+end
+
+local function jsonPost(url, payload, headers)
+    local h = { ["Content-Type"] = "application/json" }
+    if headers then for k, v in pairs(headers) do h[k] = v end end
+    local res = httpRequest({
+        Url = url, Method = "POST", Headers = h,
+        Body = HttpService:JSONEncode(payload),
+    })
+    local text = responseBody(res)
+    if not text then return nil end
+    local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
+    if not ok or type(data) ~= "table" then return nil end
+    return data
+end
+
+local function jsonGet(url, headers)
+    local h = headers or {}
+    local res = httpRequest({ Url = url, Method = "GET", Headers = h })
+    local text = responseBody(res)
+    if not text then
+        local ok, body = pcall(function() return game:HttpGet(url) end)
+        if ok and type(body) == "string" then text = body end
+    end
+    if not text then return nil end
+    local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
+    if not ok or type(data) ~= "table" then return nil end
+    return data
+end
+
+--=====================================================================
+-- SOUNDS
+--=====================================================================
+local SOUND = {
+    Click     = "rbxassetid://9125402735",
+    ToggleOn  = "rbxassetid://9125403185",
+    ToggleOff = "rbxassetid://9125403108",
+    Done      = "rbxassetid://9125402735",
+    Hover     = "rbxassetid://9125403108",
+}
+
+local function playSound(id, pitch, volume)
+    if not Config.Sounds then return end
+    local s = Instance.new("Sound")
+    s.SoundId = id
+    s.Volume = volume or 0.45
+    s.PlaybackSpeed = pitch or 1
+    s.Parent = SoundService
+    s:Play()
+    task.delay(2, function()
+        if s and s.Parent then s:Destroy() end
+    end)
+end
+
+--=====================================================================
+-- OPENING BOOK
+--=====================================================================
+local OPENING_BOOK = {
+    ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"] = "e2e4",
+    ["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"] = "e7e5",
+    ["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"] = "g1f3",
+    ["rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"] = "b8c6",
+    ["r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"] = "f1b5",
+    ["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"] = "g1f3",
+}
+
+local function getBookMove(fen)
+    if not Config.BookEnabled then return nil end
+    return OPENING_BOOK[fen]
+end
+
+--=====================================================================
+-- LOADING SCREEN
+--=====================================================================
+local CHESS_GLYPHS = { "♜", "♞", "♝", "♛", "♚", "♟", "♖", "♘", "♗", "♕", "♔", "♙" }
+local PALETTE = {
+    Color3.fromRGB(0, 255, 255),
+    Color3.fromRGB(170, 0, 255),
+    Color3.fromRGB(255, 0, 220),
+    Color3.fromRGB(240, 240, 255),
+}
+
+local function showLoading()
+    if not PlayerGui then return end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "HamzaLoading"
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2147483647
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = PlayerGui
+    State.guiRefs.loading = gui
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    bg.BorderSizePixel = 0
+    bg.ClipsDescendants = true
+    bg.ZIndex = 100
+    bg.Parent = gui
+
+    local nebula = Instance.new("Frame")
+    nebula.Size = UDim2.fromScale(1.5, 1.5)
+    nebula.Position = UDim2.fromScale(-0.25, -0.25)
+    nebula.BackgroundColor3 = Color3.fromRGB(8, 4, 24)
+    nebula.BorderSizePixel = 0
+    nebula.ZIndex = 101
+    nebula.Parent = bg
+    local ng = Instance.new("UIGradient")
+    ng.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 0, 0)),
+        ColorSequenceKeypoint.new(0.4, Color3.fromRGB(10, 0, 36)),
+        ColorSequenceKeypoint.new(0.7, Color3.fromRGB(0, 16, 42)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 0)),
+    })
+    ng.Rotation = 45
+    ng.Parent = nebula
+    task.spawn(function()
+        while gui.Parent do
+            ng.Rotation = (ng.Rotation + 0.22) % 360
+            task.wait(0.03)
+        end
+    end)
+
+    local movers = {}
+    local layerDefs = {
+        { count = 9, minSize = 130, maxSize = 220, speed = 0.55, trans = 0.82, rot = 22 },
+        { count = 13, minSize = 80, maxSize = 140, speed = 0.95, trans = 0.76, rot = 18 },
+        { count = 17, minSize = 44, maxSize = 80, speed = 1.45, trans = 0.70, rot = 14 },
+    }
+    for _, layer in ipairs(layerDefs) do
+        local layerFrame = Instance.new("Frame")
+        layerFrame.Size = UDim2.fromScale(1, 1)
+        layerFrame.BackgroundTransparency = 1
+        layerFrame.ZIndex = 102
+        layerFrame.Parent = bg
+        for _ = 1, layer.count do
+            local g = Instance.new("TextLabel")
+            g.Text = CHESS_GLYPHS[math.random(1, #CHESS_GLYPHS)]
+            g.Font = Enum.Font.GothamBlack
+            g.TextSize = math.random(layer.minSize, layer.maxSize)
+            g.TextColor3 = PALETTE[math.random(1, #PALETTE)]
+            g.TextTransparency = layer.trans + math.random() * 0.06
+            g.BackgroundTransparency = 1
+            g.AnchorPoint = Vector2.new(0.5, 0.5)
+            g.Size = UDim2.fromOffset(g.TextSize + 40, g.TextSize + 40)
+            g.Rotation = math.random(-layer.rot, layer.rot)
+            g.ZIndex = 103
+            g.Parent = layerFrame
+            movers[#movers + 1] = {
+                label = g,
+                x = math.random() * 1.2 - 0.1,
+                y = math.random() * 1.6 - 0.3,
+                vy = layer.speed * (0.7 + math.random() * 0.6),
+                vx = (math.random() < 0.5 and -1 or 1) * layer.speed * 0.10,
+                baseRot = g.Rotation,
+                wobble = math.random() * math.pi * 2,
+                wobbleSpd = 0.6 + math.random() * 0.8,
+            }
+        end
+    end
+    for _, m in ipairs(movers) do
+        m.label.Position = UDim2.fromScale(m.x, m.y)
+    end
+    local scrollConn
+    scrollConn = RunService.Heartbeat:Connect(function(dt)
+        if not gui.Parent then
+            if scrollConn then scrollConn:Disconnect() end
+            return
+        end
+        for _, m in ipairs(movers) do
+            m.y = m.y + m.vy * dt * 0.22
+            m.x = m.x + m.vx * dt * 0.10
+            if m.y > 1.35 then
+                m.y = -0.35
+                m.x = math.random() * 1.2 - 0.1
+            end
+            if m.x > 1.25 then m.x = -0.25
+            elseif m.x < -0.25 then m.x = 1.25 end
+            m.wobble = m.wobble + dt * m.wobbleSpd
+            if m.label and m.label.Parent then
+                m.label.Rotation = m.baseRot + math.sin(m.wobble) * 8
+                m.label.Position = UDim2.fromScale(m.x, m.y)
+            end
+        end
+    end)
+
+    task.spawn(function()
+        while gui.Parent do
+            local s = Instance.new("Frame")
+            s.Size = UDim2.fromOffset(math.random(180, 380), 2)
+            s.BackgroundColor3 = PALETTE[math.random(1, #PALETTE)]
+            s.BackgroundTransparency = 0.45
+            s.BorderSizePixel = 0
+            s.AnchorPoint = Vector2.new(0.5, 0.5)
+            s.Rotation = -28
+            s.Position = UDim2.new(-0.2, 0, math.random(), 0)
+            s.ZIndex = 104
+            s.Parent = bg
+            TweenService:Create(s, TweenInfo.new(1.1, Enum.EasingStyle.Quad), {
+                Position = UDim2.new(1.25, 0, math.random(), 0),
+                BackgroundTransparency = 1,
+            }):Play()
+            task.delay(1.2, function()
+                if s and s.Parent then s:Destroy() end
+            end)
+            task.wait(0.35)
+        end
+    end)
+
+    local title = Instance.new("TextLabel")
+    title.Text = "HAMZA MADE TS FOR FREE"
+    title.Font = Enum.Font.GothamBlack
+    title.TextColor3 = Color3.fromRGB(0, 255, 255)
+    title.TextScaled = true
+    title.BackgroundTransparency = 1
+    title.AnchorPoint = Vector2.new(0.5, 0.5)
+    title.Position = UDim2.fromScale(0.5, 0.40)
+    title.Size = UDim2.fromScale(0.92, 0.11)
+    title.ZIndex = 110
+    title.Parent = bg
+    local tg = Instance.new("UIGradient")
+    tg.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 255, 255)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(190, 0, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 255, 255)),
+    })
+    tg.Parent = title
+    local ts = Instance.new("UIStroke")
+    ts.Color = Color3.fromRGB(0, 255, 255)
+    ts.Thickness = 1.5
+    ts.Transparency = 0.55
+    ts.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    ts.Parent = title
+    task.spawn(function()
+        while gui.Parent do
+            tg.Rotation = (tg.Rotation + 2.2) % 360
+            task.wait(0.02)
+        end
+    end)
+    task.spawn(function()
+        while gui.Parent do
+            local pulse = 1 + math.sin(tick() * 3) * 0.015
+            title.Size = UDim2.fromScale(0.92 * pulse, 0.11 * pulse)
+            task.wait(0.03)
+        end
+    end)
+
+    local sub = Instance.new("TextLabel")
+    sub.Text = "maia 3 · stockfish · vortex · rochess assist"
+    sub.Font = Enum.Font.Code
+    sub.TextSize = 12
+    sub.TextColor3 = Color3.fromRGB(155, 155, 200)
+    sub.BackgroundTransparency = 1
+    sub.AnchorPoint = Vector2.new(0.5, 0.5)
+    sub.Position = UDim2.fromScale(0.5, 0.50)
+    sub.Size = UDim2.fromScale(0.75, 0.05)
+    sub.ZIndex = 110
+    sub.Parent = bg
+
+    local barBg = Instance.new("Frame")
+    barBg.Size = UDim2.new(0.6, 0, 0, 6)
+    barBg.AnchorPoint = Vector2.new(0.5, 0.5)
+    barBg.Position = UDim2.fromScale(0.5, 0.58)
+    barBg.BackgroundColor3 = Color3.fromRGB(18, 18, 30)
+    barBg.BorderSizePixel = 0
+    barBg.ZIndex = 110
+    barBg.Parent = bg
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(1, 0)
+    bc.Parent = barBg
+    local barFill = Instance.new("Frame")
+    barFill.Size = UDim2.new(0, 0, 1, 0)
+    barFill.BackgroundColor3 = Color3.fromRGB(0, 255, 255)
+    barFill.BorderSizePixel = 0
+    barFill.ZIndex = 111
+    barFill.Parent = barBg
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(1, 0)
+    fc.Parent = barFill
+    local fg = Instance.new("UIGradient")
+    fg.Color = ColorSequence.new(Color3.fromRGB(0, 255, 255), Color3.fromRGB(170, 0, 255))
+    fg.Parent = barFill
+
+    local pct = Instance.new("TextLabel")
+    pct.Text = "0%"
+    pct.Font = Enum.Font.Code
+    pct.TextSize = 15
+    pct.TextColor3 = Color3.fromRGB(210, 210, 235)
+    pct.BackgroundTransparency = 1
+    pct.AnchorPoint = Vector2.new(0.5, 0.5)
+    pct.Position = UDim2.fromScale(0.5, 0.65)
+    pct.Size = UDim2.new(0.2, 0, 0, 20)
+    pct.ZIndex = 110
+    pct.Parent = bg
+
+    for i = 0, 100 do
+        barFill.Size = UDim2.new(i / 100, 0, 1, 0)
+        pct.Text = tostring(i) .. "%"
+        task.wait(0.010)
+    end
+    task.wait(0.18)
+
+    playSound(SOUND.Done, 1.15, 0.55)
+    task.wait(0.10)
+
+    TweenService:Create(bg, TweenInfo.new(0.28, Enum.EasingStyle.Quad), {
+        BackgroundTransparency = 1,
+    }):Play()
+    for _, m in ipairs(movers) do
+        if m.label and m.label.Parent then
+            TweenService:Create(m.label, TweenInfo.new(0.28), { TextTransparency = 1 }):Play()
+        end
+    end
+    TweenService:Create(title, TweenInfo.new(0.28), { TextTransparency = 1 }):Play()
+    TweenService:Create(sub, TweenInfo.new(0.28), { TextTransparency = 1 }):Play()
+    TweenService:Create(pct, TweenInfo.new(0.28), { TextTransparency = 1 }):Play()
+    TweenService:Create(barBg, TweenInfo.new(0.28), { BackgroundTransparency = 1 }):Play()
+    TweenService:Create(barFill, TweenInfo.new(0.28), { BackgroundTransparency = 1 }):Play()
+    task.wait(0.32)
+    if scrollConn then scrollConn:Disconnect() end
+    if gui and gui.Parent then gui:Destroy() end
+    State.loadingDone = true
+end
+
+--=====================================================================
+-- GAME MODULES
+--=====================================================================
+local function loadModules()
+    if State.App and State.Engine then
+        return State.App, State.Engine, State.VortexBot
+    end
+
+    local ok = pcall(function()
+        local rs = ReplicatedStorage
+        local cc = rs:FindFirstChild("ChessClient")
+            or rs:WaitForChild("ChessClient", 8)
+        local chess = rs:FindFirstChild("Chess")
+            or rs:WaitForChild("Chess", 8)
+
+        local appMod = cc and (cc:FindFirstChild("App") or cc:WaitForChild("App", 8))
+        local engineMod = chess and (chess:FindFirstChild("Engine") or chess:WaitForChild("Engine", 8))
+        local vortexMod = chess and chess:FindFirstChild("VortexBot")
+
+        local function req(mod)
+            if not mod then return nil end
+            local ok1, r = pcall(require, mod)
+            if ok1 and type(r) == "table" then return r end
+            local ok2, r2 = pcall(function()
+                if type(setthreadidentity) == "function" then setthreadidentity(2) end
+                local x = require(mod)
+                if type(setthreadidentity) == "function" then setthreadidentity(8) end
+                return x
+            end)
+            if ok2 and type(r2) == "table" then return r2 end
+            return nil
+        end
+
+        State.App = req(appMod)
+        State.Engine = req(engineMod)
+        State.VortexBot = req(vortexMod)
+    end)
+
+    if not ok or not State.App or not State.Engine then
+        return nil, nil, nil
+    end
+    return State.App, State.Engine, State.VortexBot
+end
+
+--=====================================================================
+-- CHESS HELPERS (correct 0-based indexing via Engine.algToIndex64)
+--=====================================================================
+local function isValidUci(uci)
+    if type(uci) ~= "string" then return false end
+    return uci:lower():match("^[a-h][1-8][a-h][1-8][qrbn]?$") ~= nil
+end
+
+local function cleanUci(uci)
+    if type(uci) ~= "string" then return nil end
+    local s = uci:lower():gsub("%s+", "")
+    if isValidUci(s) then return s end
+    return nil
+end
+
+-- RoChess uses Engine.algToIndex64("e2") -> integer expected by App.board:setArrow.
+-- Do NOT invent a 1-based fallback: that is what broke Maia arrows.
+local function algToIdx(Engine, square)
+    if not Engine or type(Engine.algToIndex64) ~= "function" then return nil end
+    local ok, idx = pcall(Engine.algToIndex64, square)
+    if ok and type(idx) == "number" then return idx end
+    return nil
+end
+
+local function uciToIndexes(Engine, uci)
+    local clean = cleanUci(uci)
+    if not clean then return nil end
+    local from = algToIdx(Engine, clean:sub(1, 2))
+    local to   = algToIdx(Engine, clean:sub(3, 4))
+    local promo = PROMO_ID[clean:sub(5, 5)]
+    if not from or not to then return nil end
+    return from, to, promo
+end
+
+local function depthFromElo(elo)
+    local d = math.floor((elo - 500) / 130 + 0.5)
+    return math.clamp(d, 1, 18)
+end
+
+local function isOurTurn(session, fen)
+    if not session then return false end
+    if type(session.isMyTurn) == "function" then
+        local ok, result = pcall(session.isMyTurn, session)
+        if ok and type(result) == "boolean" then return result end
+    end
+    local side = fen:match("%s([wb])%s")
+    local myColor = session.myColor
+    if not side or not myColor then return false end
+    return (side == "w" and myColor == 1) or (side == "b" and myColor == -1)
+end
+
+local function canPlay(session)
+    if not session or session.over then return false end
+    if session.viewPly and session.ucis and session.viewPly ~= #session.ucis then
+        return false
+    end
+    if session.myColor == nil or session.myColor == 0 then return false end
+    return true
+end
+
+--=====================================================================
+-- OVERLAY FALLBACK ARROWS
+--=====================================================================
+local function getOverlayGui()
+    if State.guiRefs.arrows and State.guiRefs.arrows.Parent then
+        return State.guiRefs.arrows
+    end
+    if not PlayerGui then return nil end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "HamzaArrows"
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 99999
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = PlayerGui
+    State.guiRefs.arrows = gui
+    return gui
+end
+
+local function clearOverlayArrows()
+    for _, obj in ipairs(State.overlayArrows) do
+        if obj and obj.Parent then obj:Destroy() end
+    end
+    State.overlayArrows = {}
+end
+
+local function findSquareFrame(sq)
+    if not PlayerGui then return nil end
+    sq = sq:lower()
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible then
+            local n = d.Name:lower()
+            if n == sq then return d end
+            local m = n:match("([a-h][1-8])$")
+            if m == sq then return d end
+        end
+    end
+    return nil
+end
+
+local function drawOverlayArrow(uci, color, alpha)
+    local clean = cleanUci(uci)
+    if not clean then return false end
+    local fromSq, toSq = clean:sub(1, 2), clean:sub(3, 4)
+    local fromFrame = findSquareFrame(fromSq)
+    local toFrame = findSquareFrame(toSq)
+    if not fromFrame or not toFrame then return false end
+    local gui = getOverlayGui()
+    if not gui then return false end
+
+    local p1, s1 = fromFrame.AbsolutePosition, fromFrame.AbsoluteSize
+    local p2, s2 = toFrame.AbsolutePosition, toFrame.AbsoluteSize
+    local c1 = Vector2.new(p1.X + s1.X / 2, p1.Y + s1.Y / 2)
+    local c2 = Vector2.new(p2.X + s2.X / 2, p2.Y + s2.Y / 2)
+    local d = c2 - c1
+    local len = d.Magnitude
+    if len < 2 then return false end
+
+    local thick = math.max(4, math.min(s1.X, s1.Y) * 0.12)
+    local shaft = Instance.new("Frame")
+    shaft.BackgroundColor3 = color
+    shaft.BackgroundTransparency = 1 - (alpha or 0.5)
+    shaft.BorderSizePixel = 0
+    shaft.AnchorPoint = Vector2.new(0, 0.5)
+    shaft.Position = UDim2.fromOffset(c1.X, c1.Y)
+    shaft.Size = UDim2.fromOffset(math.max(4, len - math.min(s1.X, s1.Y) * 0.35), thick)
+    shaft.Rotation = math.deg(math.atan2(d.Y, d.X))
+    shaft.ZIndex = 2
+    shaft.Parent = gui
+    local sc = Instance.new("UICorner")
+    sc.CornerRadius = UDim.new(1, 0)
+    sc.Parent = shaft
+    State.overlayArrows[#State.overlayArrows + 1] = shaft
+
+    local head = Instance.new("Frame")
+    head.BackgroundColor3 = color
+    head.BackgroundTransparency = 1 - (alpha or 0.5)
+    head.BorderSizePixel = 0
+    head.AnchorPoint = Vector2.new(0.5, 0.5)
+    head.Position = UDim2.fromOffset(c2.X, c2.Y)
+    head.Size = UDim2.fromOffset(thick * 2, thick * 2)
+    head.Rotation = 45
+    head.ZIndex = 3
+    head.Parent = gui
+    local hc = Instance.new("UICorner")
+    hc.CornerRadius = UDim.new(1, 0)
+    hc.Parent = head
+    State.overlayArrows[#State.overlayArrows + 1] = head
+    return true
+end
+
+--=====================================================================
+-- NATIVE ARROWS
+--=====================================================================
+local function clearNativeArrows()
+    local App = State.App
+    if not App or not App.board then return end
+    if type(App.board.setArrow) ~= "function" then return end
+    for _, key in pairs(ARROW_KEYS) do
+        pcall(function() App.board:setArrow(key, nil) end)
+        pcall(App.board.setArrow, App.board, key, nil)
+    end
+end
+
+local function clearArrow()
+    clearOverlayArrows()
+    clearNativeArrows()
+end
+
+local function drawNative(fromIdx, toIdx, key, color, alpha)
+    local App = State.App
+    if not App or not App.board then return false end
+    if type(App.board.setArrow) ~= "function" then return false end
+    key = key or ARROW_KEYS.best
+    color = color or Config.ArrowColor
+    alpha = alpha or Config.ArrowAlpha
+
+    local ok = pcall(function()
+        return App.board:setArrow(key, fromIdx, toIdx, color, alpha)
+    end)
+    if ok then return true end
+
+    ok = pcall(App.board.setArrow, App.board, key, fromIdx, toIdx, color, alpha)
+    if ok then return true end
+    return false
+end
+
+local function drawArrow(fromIdx, toIdx, key, color, alpha, uci)
+    local nativeOk = drawNative(fromIdx, toIdx, key, color, alpha)
+    if not nativeOk and Config.UseOverlayFallback and uci then
+        if key == ARROW_KEYS.best then clearOverlayArrows() end
+        drawOverlayArrow(uci, color or Config.ArrowColor, (alpha or Config.ArrowAlpha) * 1.2)
+    end
+    return nativeOk
+end
+
+--=====================================================================
+-- ENGINES
+--=====================================================================
+local function extractUciFromData(data)
+    if type(data) ~= "table" then return nil end
+    local candidates = {
+        data.bestMove, data.best_move, data.move, data.uci,
+    }
+    if type(data.top_moves) == "table" and data.top_moves[1] then
+        local tm = data.top_moves[1]
+        candidates[#candidates + 1] = tm.uci
+        candidates[#candidates + 1] = tm.best_move
+        candidates[#candidates + 1] = tm.move
+    end
+    if type(data.bestmove) == "string" then
+        local m = data.bestmove:match("bestmove%s+(%S+)") or data.bestmove
+        candidates[#candidates + 1] = m
+    end
+    for _, m in ipairs(candidates) do
+        local clean = cleanUci(m)
+        if clean then return clean end
+    end
+    return nil
+end
+
+local function randomLegalMove(session, Engine)
+    if not session or not session.engine then return nil end
+    local ok, legal = pcall(function() return session.engine:legalMoves() end)
+    if not ok or type(legal) ~= "table" or #legal == 0 then return nil end
+    local move = legal[math.random(1, #legal)]
+    local okUci, uci = pcall(function() return Engine.moveToUci(move) end)
+    if okUci then
+        local clean = cleanUci(uci)
+        if clean then return clean, "random" end
+    end
+    return nil
+end
+
+local function chessApi(fen, depth)
+    local data = jsonPost("https://chess-api.com/v1", {
+        fen = fen,
+        depth = math.clamp(depth, 1, 18),
+        maxThinkingTime = 900,
+    })
+    if not data or data.type == "error" then return nil end
+    local uci = extractUciFromData(data)
+    if not uci then return nil end
+    return uci, "stockfish-api", data
+end
+
+local function stockfishOnline(fen, depth)
+    local url = "https://stockfish.online/api/s/v2.php?fen="
+        .. HttpService:UrlEncode(fen)
+        .. "&depth=" .. tostring(math.clamp(depth, 1, 15))
+    local data = jsonGet(url)
+    if not data or data.success == false then return nil end
+    local uci = extractUciFromData(data)
+    if not uci then return nil end
+    return uci, "stockfish.online", data
+end
+
+local function localVortexMove(session)
+    local Bot = State.VortexBot
+    if not Bot or type(Bot.think) ~= "function" then return nil end
+    if not session or type(session.searchArgs) ~= "function" then return nil end
+    local ok, fen, moves = pcall(function()
+        return session:searchArgs()
+    end)
+    if not ok or type(fen) ~= "string" or type(moves) ~= "table" then return nil end
+    local ok2, result = pcall(Bot.think, fen, moves, {
+        rating = Config.VortexRating,
+        depth = Config.VortexDepth,
+        time = 1,
+        noise = Config.VortexNoise,
+        blunder = Config.VortexBlunder,
+    }, { slice = false })
+    if not ok2 then return nil end
+    local uci = cleanUci(result)
+    if not uci then return nil end
+    return uci, "vortex", { rating = Config.VortexRating }
+end
+
+local function localGameBot(session, depth)
+    local Bot = nil
+    local ok = pcall(function()
+        local rs = ReplicatedStorage
+        local chess = rs:FindFirstChild("Chess")
+        if chess then
+            local b = chess:FindFirstChild("Bot")
+            if b then
+                local okR, mod = pcall(require, b)
+                if okR and type(mod) == "table" then Bot = mod end
+            end
+        end
+    end)
+    if not ok or not Bot or type(Bot.analyse) ~= "function" then return nil end
+    if not session.startFen or not session.ucis then return nil end
+    local ucis = table.clone(session.ucis)
+    local okA, result = pcall(Bot.analyse, session.startFen, ucis, Config.ThinkTime, math.clamp(depth, 1, 14))
+    if not okA or type(result) ~= "table" then return nil end
+    local uci = extractUciFromData(result)
+    if not uci then return nil end
+    return uci, "game-bot", result
+end
+
+-- Maia 3: POST /api/bestmove, parse bestMove + top_moves
+local function maiaBestMove(fen, elo, lines)
+    local data = jsonPost(MAIA_URL .. "/api/bestmove", {
+        fen = fen,
+        elo_self = math.clamp(elo, 600, 2800),
+        lines = lines or 5,
+    }, { ["x-api-key"] = MAIA_KEY })
+    if not data then return nil end
+    local uci = extractUciFromData(data)
+    if not uci then return nil end
+    local meta = {
+        win_probability = data.evaluation and data.evaluation.winProbability
+            or (data.position and data.position.win_probability),
+        eval_cp = data.evaluation and data.evaluation.value
+            or (data.position and data.position.eval_cp),
+        top_moves = data.top_moves,
+        lines = data.lines,
+        maia = true,
+    }
+    return uci, "maia3", meta
+end
+
+local function maiaTacticalVision(fen, elo, playerColor, topN)
+    return jsonPost(MAIA_URL .. "/api/tactical-vision", {
+        fen = fen,
+        elo_self = math.clamp(elo, 600, 2800),
+        elo_oppo = math.clamp(elo, 600, 2800),
+        top_n = topN or 5,
+        player_color = playerColor or "white",
+        compare_elos = false,
+    }, { ["x-api-key"] = MAIA_KEY })
+end
+
+local function getBestMove(fen, session, useMaia)
+    if Config.BookEnabled then
+        local book = getBookMove(fen)
+        if book then return book, "book", nil end
+    end
+
+    if useMaia then
+        local uci, source, meta = maiaBestMove(fen, Config.MaiaElo, 5)
+        if uci then return uci, source, meta end
+        -- Maia unreachable -> fall through to Stockfish
+    end
+
+    if Config.EngineMode == "vortex" then
+        local uci, source, meta = localVortexMove(session)
+        if uci then return uci, source, meta end
+    end
+
+    local depth = depthFromElo(Config.StockfishElo)
+    local uci, source, meta = chessApi(fen, depth)
+    if uci then return uci, source, meta end
+
+    uci, source, meta = stockfishOnline(fen, depth)
+    if uci then return uci, source, meta end
+
+    uci, source, meta = localVortexMove(session)
+    if uci then return uci, source, meta end
+
+    uci, source, meta = localGameBot(session, depth)
+    if uci then return uci, source, meta end
+
+    return nil, nil, nil
+end
+
+--=====================================================================
+-- UI HELPERS
+--=====================================================================
+local function make(class, props)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do inst[k] = v end
+    return inst
+end
+
+local function corner(inst, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = inst
+    return c
+end
+
+local function stroke(inst, color, transparency, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Transparency = transparency or 0
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = inst
+    return s
+end
+
+local function gradient(inst, c1, c2, rotation)
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new(c1, c2)
+    g.Rotation = rotation or 0
+    g.Parent = inst
+    return g
+end
+
+--=====================================================================
+-- MENU (v7)
+--=====================================================================
+local function buildMenu()
+    if not PlayerGui then return nil end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "HamzaMenu"
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2147483646
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = PlayerGui
+    State.guiRefs.menu = gui
+
+    local WIN_W, WIN_H = 380, 620
+    local win = make("Frame", {
+        Name = "Window",
+        Size = UDim2.fromOffset(WIN_W, WIN_H),
+        Position = UDim2.new(0, 12, 0, 48),
+        BackgroundColor3 = Color3.fromRGB(8, 8, 14),
+        BackgroundTransparency = 0.02,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        Active = true,
+        Parent = gui,
+    })
+    corner(win, 18)
+    stroke(win, Color3.fromRGB(80, 70, 160), 0.30, 1)
+    gradient(win, Color3.fromRGB(22, 18, 40), Color3.fromRGB(6, 6, 12), 110)
+
+    -- animated outer glow
+    local glow = Instance.new("Frame")
+    glow.Size = UDim2.new(1, 6, 1, 6)
+    glow.Position = UDim2.new(0, -3, 0, -3)
+    glow.BackgroundTransparency = 1
+    glow.Parent = win
+    corner(glow, 20)
+    local gs = stroke(glow, Color3.fromRGB(0, 255, 255), 0.60, 1.5)
+    task.spawn(function()
+        local t = 0
+        while gui.Parent do
+            t = t + 0.04
+            gs.Transparency = 0.55 + math.sin(t) * 0.25
+            task.wait(0.05)
+        end
+    end)
+
+    -- floating restore pill
+    local pill = make("TextButton", {
+        Name = "RestorePill",
+        Text = "HAMZA",
+        Font = Enum.Font.GothamBlack,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(0, 255, 255),
+        BackgroundColor3 = Color3.fromRGB(8, 8, 14),
+        BackgroundTransparency = 0.05,
+        BorderSizePixel = 0,
+        Size = UDim2.fromOffset(78, 36),
+        Position = UDim2.new(0, 12, 0, 48),
+        Visible = false,
+        Parent = gui,
+    })
+    corner(pill, 13)
+    stroke(pill, Color3.fromRGB(0, 255, 255), 0.35, 1)
+
+    -- header
+    local header = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 58),
+        BackgroundTransparency = 1,
+        Parent = win,
+    })
+    local title = make("TextLabel", {
+        Text = "HAMZA MADE TS FOR FREE",
+        Font = Enum.Font.GothamBlack,
+        TextSize = 15,
+        TextColor3 = Color3.fromRGB(0, 255, 255),
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(16, 9),
+        Size = UDim2.new(1, -70, 0, 18),
+        Parent = header,
+    })
+    gradient(title, Color3.fromRGB(0, 255, 255), Color3.fromRGB(170, 0, 255), 0)
+
+    local sub = make("TextLabel", {
+        Text = "maia 3 · stockfish · vortex · v7",
+        Font = Enum.Font.Code,
+        TextSize = 10,
+        TextColor3 = Color3.fromRGB(130, 130, 165),
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(16, 31),
+        Size = UDim2.new(1, -70, 0, 14),
+        Parent = header,
+    })
+
+    local minBtn = make("TextButton", {
+        Text = "—",
+        Font = Enum.Font.GothamBlack,
+        TextSize = 16,
+        TextColor3 = Color3.fromRGB(220, 220, 240),
+        BackgroundColor3 = Color3.fromRGB(30, 26, 48),
+        BackgroundTransparency = 0.15,
+        BorderSizePixel = 0,
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -12, 0, 12),
+        Size = UDim2.fromOffset(32, 30),
+        Parent = header,
+    })
+    corner(minBtn, 9)
+    stroke(minBtn, Color3.fromRGB(0, 255, 255), 0.6, 1)
+
+    -- tabs
+    local tabBar = make("Frame", {
+        Position = UDim2.new(0, 12, 0, 60),
+        Size = UDim2.new(1, -24, 0, 30),
+        BackgroundTransparency = 1,
+        Parent = win,
+    })
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        Padding = UDim.new(0, 5),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Parent = tabBar,
+    })
+
+    local pages = {}
+    local function makeTab(name, order)
+        local b = make("TextButton", {
+            Text = name,
+            Font = Enum.Font.GothamBold,
+            TextSize = 9,
+            TextColor3 = Color3.fromRGB(180, 180, 210),
+            BackgroundColor3 = Color3.fromRGB(24, 22, 40),
+            BackgroundTransparency = 0.2,
+            AutoButtonColor = false,
+            Size = UDim2.fromOffset(72, 28),
+            LayoutOrder = order,
+            Parent = tabBar,
+        })
+        corner(b, 8)
+        stroke(b, Color3.fromRGB(70, 60, 120), 0.7, 1)
+
+        local page = make("ScrollingFrame", {
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Position = UDim2.new(0, 0, 0, 94),
+            Size = UDim2.new(1, 0, 1, -172),
+            ScrollBarThickness = 2,
+            ScrollBarImageColor3 = Color3.fromRGB(0, 255, 255),
+            CanvasSize = UDim2.new(0, 0, 0, 0),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            Parent = win,
+            Visible = false,
+        })
+        make("UIListLayout", {
+            FillDirection = Enum.FillDirection.Vertical,
+            Padding = UDim.new(0, 6),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+            Parent = page,
+        })
+        make("UIPadding", {
+            PaddingLeft = UDim.new(0, 14),
+            PaddingRight = UDim.new(0, 14),
+            PaddingTop = UDim.new(0, 6),
+            PaddingBottom = UDim.new(0, 10),
+            Parent = page,
+        })
+        pages[name] = { button = b, page = page }
+
+        b.MouseButton1Click:Connect(function()
+            for _, p in pairs(pages) do
+                p.page.Visible = false
+                p.button.TextColor3 = Color3.fromRGB(180, 180, 210)
+                p.button.BackgroundColor3 = Color3.fromRGB(24, 22, 40)
+            end
+            page.Visible = true
+            b.TextColor3 = Color3.fromRGB(0, 255, 255)
+            b.BackgroundColor3 = Color3.fromRGB(30, 40, 70)
+            playSound(SOUND.Click, 1)
+        end)
+        return page
+    end
+
+    local enginePage = makeTab("ENGINE", 1)
+    local arrowPage  = makeTab("ARROWS", 2)
+    local maiaPage   = makeTab("MAIA", 3)
+    local autoPage   = makeTab("AUTO", 4)
+    local toolPage   = makeTab("TOOLS", 5)
+    local infoPage   = makeTab("INFO", 6)
+    pages["ENGINE"].page.Visible = true
+    pages["ENGINE"].button.TextColor3 = Color3.fromRGB(0, 255, 255)
+    pages["ENGINE"].button.BackgroundColor3 = Color3.fromRGB(30, 40, 70)
+
+    local function section(parent, text)
+        return make("TextLabel", {
+            Text = text:upper(),
+            Font = Enum.Font.GothamBold,
+            TextSize = 9,
+            TextColor3 = Color3.fromRGB(0, 255, 255),
+            BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(1, 0, 0, 14),
+            Parent = parent,
+        })
+    end
+
+    local function toggle(parent, text, default, callback)
+        local f = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 27),
+            BackgroundTransparency = 1,
+            Parent = parent,
+        })
+        make("TextLabel", {
+            Text = text,
+            Font = Enum.Font.Gotham,
+            TextSize = 12,
+            TextColor3 = Color3.fromRGB(225, 223, 240),
+            BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(1, -42, 1, 0),
+            Parent = f,
+        })
+        local track = make("Frame", {
+            Size = UDim2.fromOffset(34, 18),
+            Position = UDim2.new(1, -34, 0.5, -9),
+            BackgroundColor3 = default and Color3.fromRGB(0, 200, 210) or Color3.fromRGB(45, 42, 62),
+            BorderSizePixel = 0,
+            Parent = f,
+        })
+        corner(track, 9)
+        local knob = make("Frame", {
+            Size = UDim2.fromOffset(14, 14),
+            Position = UDim2.new(0, default and 18 or 2, 0.5, -7),
+            BackgroundColor3 = Color3.fromRGB(250, 248, 255),
+            BorderSizePixel = 0,
+            Parent = track,
+        })
+        corner(knob, 7)
+        local on = default
+        local btn = make("TextButton", {
+            Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = f,
+        })
+        btn.MouseButton1Click:Connect(function()
+            on = not on
+            track.BackgroundColor3 = on and Color3.fromRGB(0, 200, 210) or Color3.fromRGB(45, 42, 62)
+            knob.Position = UDim2.new(0, on and 18 or 2, 0.5, -7)
+            playSound(on and SOUND.ToggleOn or SOUND.ToggleOff, on and 1.05 or 0.95)
+            if callback then callback(on) end
+        end)
+    end
+
+    local function slider(parent, text, min, max, initial, suffix, callback)
+        local f = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 42),
+            BackgroundTransparency = 1,
+            Parent = parent,
+        })
+        make("TextLabel", {
+            Text = text, Font = Enum.Font.Gotham, TextSize = 11,
+            TextColor3 = Color3.fromRGB(225, 223, 240), BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(1, -72, 0, 16), Parent = f,
+        })
+        local val = make("TextLabel", {
+            Text = tostring(initial) .. (suffix or ""), Font = Enum.Font.Code, TextSize = 11,
+            TextColor3 = Color3.fromRGB(0, 255, 255), BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Right,
+            Size = UDim2.new(0, 68, 0, 16), Position = UDim2.new(1, -68, 0, 0), Parent = f,
+        })
+        local track = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 4), Position = UDim2.new(0, 0, 0, 28),
+            BackgroundColor3 = Color3.fromRGB(45, 42, 62), BorderSizePixel = 0, Parent = f,
+        })
+        corner(track, 2)
+        local fill = make("Frame", {
+            Size = UDim2.new((initial - min) / math.max(1, max - min), 0, 1, 0),
+            BackgroundColor3 = Color3.fromRGB(0, 255, 255), BorderSizePixel = 0, Parent = track,
+        })
+        corner(fill, 2)
+        local touch = make("TextButton", {
+            Text = "", BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 24), Position = UDim2.new(0, 0, 0, 18), Parent = f,
+        })
+        local function apply(x)
+            local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+            local v = math.floor(min + rel * (max - min) + 0.5)
+            fill.Size = UDim2.new((v - min) / math.max(1, max - min), 0, 1, 0)
+            val.Text = tostring(v) .. (suffix or "")
+            if callback then callback(v) end
+        end
+        touch.InputBegan:Connect(function(input)
+            local t = input.UserInputType
+            if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+                apply(input.Position.X)
+                local move, stop
+                move = UserInputService.InputChanged:Connect(function(i)
+                    local it = i.UserInputType
+                    if it == Enum.UserInputType.MouseMovement or it == Enum.UserInputType.Touch then
+                        apply(i.Position.X)
+                    end
+                end)
+                stop = UserInputService.InputEnded:Connect(function()
+                    if move then move:Disconnect() end
+                    if stop then stop:Disconnect() end
+                end)
+            end
+        end)
+    end
+
+    local function button(parent, text, callback, primary)
+        local b = make("TextButton", {
+            Text = text, Font = Enum.Font.GothamMedium, TextSize = 12,
+            TextColor3 = Color3.fromRGB(245, 242, 255),
+            BackgroundColor3 = primary and Color3.fromRGB(30, 90, 110) or Color3.fromRGB(48, 38, 78),
+            BackgroundTransparency = 0.1, AutoButtonColor = true,
+            Size = UDim2.new(1, 0, 0, 30), Parent = parent,
+        })
+        corner(b, 8)
+        stroke(b, Color3.fromRGB(0, 255, 255), primary and 0.35 or 0.55, 1)
+        b.MouseEnter:Connect(function()
+            playSound(SOUND.Hover, 1.3, 0.2)
+            TweenService:Create(b, TweenInfo.new(0.12), {
+                BackgroundColor3 = primary and Color3.fromRGB(40, 130, 150) or Color3.fromRGB(70, 55, 110),
+            }):Play()
+        end)
+        b.MouseLeave:Connect(function()
+            TweenService:Create(b, TweenInfo.new(0.12), {
+                BackgroundColor3 = primary and Color3.fromRGB(30, 90, 110) or Color3.fromRGB(48, 38, 78),
+            }):Play()
+        end)
+        b.MouseButton1Click:Connect(function()
+            playSound(SOUND.Click, 1)
+            if callback then callback() end
+        end)
+    end
+
+    local function selector(parent, text, options, current, callback)
+        local f = make("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = parent })
+        make("TextLabel", {
+            Text = text, Font = Enum.Font.Gotham, TextSize = 11,
+            TextColor3 = Color3.fromRGB(225, 223, 240), BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(0.5, 0, 1, 0), Parent = f,
+        })
+        local idx = 1
+        for i, o in ipairs(options) do if o == current then idx = i; break end end
+        local b = make("TextButton", {
+            Text = options[idx], Font = Enum.Font.Code, TextSize = 10,
+            TextColor3 = Color3.fromRGB(0, 255, 255),
+            BackgroundColor3 = Color3.fromRGB(28, 24, 46), BackgroundTransparency = 0.15,
+            BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0.5),
+            Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.new(0.5, 0, 0, 24), Parent = f,
+        })
+        corner(b, 6)
+        b.MouseButton1Click:Connect(function()
+            idx = idx % #options + 1
+            b.Text = options[idx]
+            playSound(SOUND.Click, 1.1)
+            if callback then callback(options[idx]) end
+        end)
+    end
+
+    --=========================================================
+    -- ENGINE PAGE
+    --=========================================================
+    section(enginePage, "Engine Mode")
+    selector(enginePage, "Primary engine", { "stockfish", "maia3", "vortex" }, Config.EngineMode, function(v)
+        Config.EngineMode = v
+        State.status.engineMode = "Mode: " .. v
+        if State.updateStatus then State.updateStatus() end
+    end)
+    toggle(enginePage, "Opening Book", Config.BookEnabled, function(on) Config.BookEnabled = on end)
+    toggle(enginePage, "Analyze on Opponent Turn", Config.AnalyzeOppTurn, function(on)
+        Config.AnalyzeOppTurn = on
+    end)
+
+    section(enginePage, "Stockfish Strength")
+    slider(enginePage, "Stockfish ELO", 600, 3200, Config.StockfishElo, "", function(v)
+        Config.StockfishElo = v
+        State.status.stockfish = "Stockfish depth " .. tostring(depthFromElo(v))
+        if State.updateStatus then State.updateStatus() end
+    end)
+
+    section(enginePage, "Vortex (Local Bot)")
+    slider(enginePage, "Rating", 400, 3600, Config.VortexRating, "", function(v)
+        Config.VortexRating = v
+    end)
+    slider(enginePage, "Depth", 2, 40, Config.VortexDepth, "", function(v)
+        Config.VortexDepth = v
+    end)
+    slider(enginePage, "Noise", 0, 100, Config.VortexNoise, "", function(v)
+        Config.VortexNoise = v
+    end)
+    slider(enginePage, "Blunder %", 0, 100, Config.VortexBlunder, "", function(v)
+        Config.VortexBlunder = v
+    end)
+
+    section(enginePage, "Actions")
+    button(enginePage, "Analyze Now", function()
+        State.best = nil
+        State.lastFen = nil
+        State.analyzing = nil
+    end, true)
+    button(enginePage, "Clear Arrows", function() clearArrow() end)
+
+    --=========================================================
+    -- ARROWS PAGE
+    --=========================================================
+    section(arrowPage, "Visibility")
+    toggle(arrowPage, "Show Best Move Arrow", Config.ShowHint, function(on)
+        Config.ShowHint = on
+        if not on then clearArrow() end
+    end)
+    toggle(arrowPage, "Show 2nd Best Arrow", Config.ShowSecond, function(on) Config.ShowSecond = on end)
+    toggle(arrowPage, "Show 3rd Best Arrow", Config.ShowThird, function(on) Config.ShowThird = on end)
+    toggle(arrowPage, "Show Opponent Reply", Config.ShowOppReply, function(on) Config.ShowOppReply = on end)
+    toggle(arrowPage, "Show Threats (Maia)", Config.ShowThreats, function(on) Config.ShowThreats = on end)
+    toggle(arrowPage, "Overlay Fallback", Config.UseOverlayFallback, function(on)
+        Config.UseOverlayFallback = on
+    end)
+
+    section(arrowPage, "Style")
+    local colours = {
+        { name = "Cyan", c = Color3.fromRGB(0, 255, 255) },
+        { name = "Magenta", c = Color3.fromRGB(255, 0, 220) },
+        { name = "Lime", c = Color3.fromRGB(80, 255, 120) },
+        { name = "Gold", c = Color3.fromRGB(255, 200, 40) },
+        { name = "White", c = Color3.fromRGB(240, 240, 255) },
+        { name = "Red", c = Color3.fromRGB(255, 80, 80) },
+    }
+    local colourIndex = 1
+    local function applyColour()
+        State.arrowColor = colours[colourIndex].c
+        State.status.colour = "Arrow: " .. colours[colourIndex].name
+        if State.updateStatus then State.updateStatus() end
+    end
+    button(arrowPage, "Cycle Arrow Colour", function()
+        colourIndex = colourIndex % #colours + 1
+        applyColour()
+    end)
+    applyColour()
+
+    slider(arrowPage, "Arrow Opacity", 0.1, 1.0, Config.ArrowAlpha, "", function(v)
+        Config.ArrowAlpha = v
+        if State.best and Config.ShowHint then
+            drawArrow(State.best.from, State.best.to, ARROW_KEYS.best, State.arrowColor, v, State.best.uci)
+        end
+    end)
+
+    section(arrowPage, "Effects")
+    button(arrowPage, "Pulse Best Arrow", function()
+        if not State.best then return end
+        local base = Config.ArrowAlpha
+        task.spawn(function()
+            for i = 1, 6 do
+                Config.ArrowAlpha = base + (i % 2 == 0 and 0.18 or 0)
+                drawArrow(State.best.from, State.best.to, ARROW_KEYS.best, State.arrowColor, Config.ArrowAlpha, State.best.uci)
+                task.wait(0.12)
+            end
+            Config.ArrowAlpha = base
+            drawArrow(State.best.from, State.best.to, ARROW_KEYS.best, State.arrowColor, base, State.best.uci)
+        end)
+    end)
+    button(arrowPage, "Test Native Arrow (e2-e4)", function()
+        if not State.App or not State.App.board then return end
+        local f = algToIdx(State.Engine, "e2")
+        local t = algToIdx(State.Engine, "e4")
+        if f and t then
+            drawNative(f, t, ARROW_KEYS.best, Color3.fromRGB(0, 255, 255), 0.5)
+        end
+    end)
+
+    --=========================================================
+    -- MAIA PAGE
+    --=========================================================
+    section(maiaPage, "Maia 3 Settings")
+    slider(maiaPage, "Maia ELO", 600, 2800, Config.MaiaElo, "", function(v)
+        Config.MaiaElo = v
+        State.status.maiaElo = "Maia ELO " .. tostring(v)
+        if State.updateStatus then State.updateStatus() end
+    end)
+    toggle(maiaPage, "Show Top Moves List", true, function(on)
+        Config.ShowMaiaTop = on
+        if State.updateStatus then State.updateStatus() end
+    end)
+    button(maiaPage, "Refresh Maia Analysis", function()
+        State.best = nil
+        State.lastFen = nil
+        State.analyzing = nil
+    end, true)
+
+    section(maiaPage, "Live Maia Data")
+    local maiaLines = {}
+    local function maiaLine(y, text)
+        local l = make("TextLabel", {
+            Text = text, Font = Enum.Font.Code, TextSize = 9,
+            TextColor3 = Color3.fromRGB(180, 178, 205), BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+            Position = UDim2.fromOffset(4, y), Size = UDim2.new(1, -8, 0, 14), Parent = maiaPage,
+        })
+        return l
+    end
+    maiaLines.status = maiaLine(6, "API: checking…")
+    maiaLines.win    = maiaLine(22, "Win probability: —")
+    maiaLines.danger = maiaLine(38, "Danger: —")
+    maiaLines.tags   = maiaLine(54, "Tags: —")
+    maiaLines.top1   = maiaLine(70, "1. —")
+    maiaLines.top2   = maiaLine(86, "2. —")
+    maiaLines.top3   = maiaLine(102, "3. —")
+    State.maiaLines = maiaLines
+
+    section(maiaPage, "Tactical Vision")
+    button(maiaPage, "Run Tactical Vision", function()
+        if not State.fen then return end
+        task.spawn(function()
+            local color = State.session and State.session.myColor == -1 and "black" or "white"
+            local data = maiaTacticalVision(State.fen, Config.MaiaElo, color, 5)
+            if data then
+                State.threats = data
+                State.threatsFen = State.fen
+                State.status.threat = "Threats updated"
+                if State.updateStatus then State.updateStatus() end
+            end
+        end)
+    end)
+
+    --=========================================================
+    -- AUTO PAGE
+    --=========================================================
+    section(autoPage, "Auto Play")
+    toggle(autoPage, "Auto Play", Config.AutoPlay, function(on) Config.AutoPlay = on end)
+    slider(autoPage, "Min Delay (s)", 0.1, 3.0, Config.MinDelay, "", function(v) Config.MinDelay = v end)
+    slider(autoPage, "Max Delay (s)", 0.1, 5.0, Config.MaxDelay, "", function(v) Config.MaxDelay = v end)
+    button(autoPage, "Play Best Move Now", function()
+        if not (State.App and State.session and State.best) then return end
+        if not canPlay(State.session) then return end
+        pcall(function()
+            local moveObj = State.session.engine:moveFromUci(State.best.uci)
+            if moveObj and type(State.App.commitMove) == "function" then
+                State.App.commitMove(State.session, moveObj)
+            elseif type(State.App.onBoardMove) == "function" then
+                State.App.onBoardMove(State.best.from, State.best.to, State.best.promo)
+            end
+        end)
+    end, true)
+    button(autoPage, "Stop Auto Play", function() Config.AutoPlay = false end)
+
+    --=========================================================
+    -- TOOLS PAGE
+    --=========================================================
+    section(toolPage, "Board & Position")
+    button(toolPage, "Copy FEN to Clipboard", function()
+        if State.fen and type(setclipboard) == "function" then
+            pcall(setclipboard, State.fen)
+            State.status.engine = "FEN copied"
+            if State.updateStatus then State.updateStatus() end
+        end
+    end)
+    button(toolPage, "Copy Move History", function()
+        if type(setclipboard) == "function" and #State.moveHistory > 0 then
+            pcall(setclipboard, table.concat(State.moveHistory, " "))
+            State.status.engine = "History copied"
+            if State.updateStatus then State.updateStatus() end
+        end
+    end)
+    button(toolPage, "Rebuild Board Map", function()
+        clearArrow()
+        State.best = nil
+        State.lastFen = nil
+        State.analyzing = nil
+        State.status.engine = "Board map rebuilt"
+        if State.updateStatus then State.updateStatus() end
+    end)
+    button(toolPage, "Clear All Arrows", function() clearArrow() end)
+
+    section(toolPage, "UI")
+    toggle(toolPage, "Touch Sounds", Config.Sounds, function(on) Config.Sounds = on end)
+    toggle(toolPage, "Compact Mode", Config.Compact, function(on)
+        Config.Compact = on
+        win.Size = on and UDim2.fromOffset(340, 400) or UDim2.fromOffset(WIN_W, WIN_H)
+    end)
+    button(toolPage, "Reset Window Position", function()
+        win.Position = UDim2.new(0, 12, 0, 48)
+    end)
+
+    --=========================================================
+    -- INFO PAGE (status)
+    --=========================================================
+    section(infoPage, "Live Status")
+    local labels = {}
+    local function statusLine(y, text)
+        return make("TextLabel", {
+            Text = text, Font = Enum.Font.Code, TextSize = 10,
+            TextColor3 = Color3.fromRGB(185, 183, 210), BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Position = UDim2.fromOffset(8, y), Size = UDim2.new(1, -16, 0, 14), Parent = infoPage,
+        })
+    end
+    labels.session = statusLine(10, "Session: waiting…")
+    labels.turn    = statusLine(28, "Turn: —")
+    labels.engine  = statusLine(46, "Engine: idle")
+    labels.best    = statusLine(64, "Best: —")
+    labels.eval    = statusLine(82, "Eval: —")
+    labels.maia    = statusLine(100, "Maia: —")
+    labels.threat  = statusLine(118, "Threats: —")
+    labels.history = statusLine(136, "History: —")
+    labels.mode    = statusLine(154, "Mode: stockfish")
+    labels.colour  = statusLine(172, "Arrow: Cyan")
+
+    --=========================================================
+    -- EVAL BAR
+    --=========================================================
+    local evalWrap = make("Frame", {
+        Position = UDim2.new(0, 12, 1, -72),
+        Size = UDim2.new(1, -24, 0, 22),
+        BackgroundColor3 = Color3.fromRGB(16, 14, 26),
+        BackgroundTransparency = 0.1,
+        BorderSizePixel = 0,
+        Parent = win,
+    })
+    corner(evalWrap, 6)
+    local evalFill = make("Frame", {
+        Size = UDim2.new(0.5, 0, 1, 0),
+        BackgroundColor3 = Color3.fromRGB(0, 255, 255),
+        BorderSizePixel = 0,
+        Parent = evalWrap,
+    })
+    corner(evalFill, 6)
+    gradient(evalFill, Color3.fromRGB(0, 255, 255), Color3.fromRGB(170, 0, 255), 0)
+    local evalLabel = make("TextLabel", {
+        Text = "EVAL +0.0", Font = Enum.Font.Code, TextSize = 9,
+        TextColor3 = Color3.fromRGB(240, 240, 255), BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1), Parent = evalWrap,
+    })
+    State.evalBar = evalWrap
+    State.evalFill = evalFill
+    State.evalLabel = evalLabel
+
+    make("TextLabel", {
+        Text = "HAMZA MADE TS FOR FREE  ·  RightShift toggle  ·  — minimize",
+        Font = Enum.Font.Code, TextSize = 8,
+        TextColor3 = Color3.fromRGB(100, 100, 140), BackgroundTransparency = 1,
+        Position = UDim2.new(0, 12, 1, -44),
+        Size = UDim2.new(1, -24, 0, 12), Parent = win,
+    })
+
+    State.status = {}
+    State.updateStatus = function()
+        labels.session.Text = State.status.session or labels.session.Text
+        labels.turn.Text    = State.status.turn    or labels.turn.Text
+        labels.engine.Text  = State.status.engine  or labels.engine.Text
+        labels.best.Text    = State.status.best    or labels.best.Text
+        labels.eval.Text    = State.status.evalText or labels.eval.Text
+        labels.maia.Text    = State.status.maia    or labels.maia.Text
+        labels.threat.Text  = State.status.threat  or labels.threat.Text
+        labels.history.Text = State.status.history or labels.history.Text
+        labels.mode.Text    = State.status.engineMode or labels.mode.Text
+        labels.colour.Text  = State.status.colour  or labels.colour.Text
+
+        local eval = State.status.eval or 0
+        local frac = math.clamp((eval + 5) / 10, 0, 1)
+        evalFill.Size = UDim2.new(frac, 0, 1, 0)
+        local sign = eval >= 0 and "+" or ""
+        evalLabel.Text = string.format("EVAL %s%.1f", sign, eval)
+
+        if State.maiaLines then
+            local ml = State.maiaLines
+            ml.status.Text = State.maiaOnline == false and "API: offline" or "API: online"
+            ml.win.Text    = State.status.maiaWin or ml.win.Text
+            ml.danger.Text = State.status.maiaDanger or ml.danger.Text
+            ml.tags.Text   = State.status.maiaTags or ml.tags.Text
+            ml.top1.Text   = State.status.maiaTop1 or ml.top1.Text
+            ml.top2.Text   = State.status.maiaTop2 or ml.top2.Text
+            ml.top3.Text   = State.status.maiaTop3 or ml.top3.Text
+        end
+    end
+
+    -- minimize / restore
+    local minimized = false
+    local function setMinimized(v)
+        minimized = v
+        win.Visible = not v
+        pill.Visible = v
+    end
+    minBtn.MouseButton1Click:Connect(function()
+        playSound(SOUND.Click, 0.9)
+        setMinimized(true)
+    end)
+    pill.MouseButton1Click:Connect(function()
+        playSound(SOUND.Click, 1.05)
+        setMinimized(false)
+    end)
+
+    -- dragging
+    local dragging, dragStart, winStart = false, nil, nil
+    header.InputBegan:Connect(function(input)
+        local t = input.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            winStart = win.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    bind(UserInputService.InputChanged, function(input)
+        if not dragging then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+        local d = input.Position - dragStart
+        win.Position = UDim2.new(
+            winStart.X.Scale, winStart.X.Offset + d.X,
+            winStart.Y.Scale, winStart.Y.Offset + d.Y
+        )
+    end)
+
+    -- hotkey
+    bind(UserInputService.InputBegan, function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.RightShift then
+            setMinimized(not minimized)
+        end
+    end)
+
+    return gui
+end
+
+--=====================================================================
+-- ANALYSIS + AUTOPLAY
+--=====================================================================
+local function setMaiaMeta(meta)
+    if not meta or not meta.top_moves then return end
+    local tm = meta.top_moves
+    State.status.maiaTop1 = string.format("1. %s  %s  %.0f%%",
+        tostring(tm[1] and tm[1].uci or "?"),
+        tostring(tm[1] and tm[1].classification or ""),
+        (tm[1] and (tm[1].probability or 0) or 0) * 100)
+    State.status.maiaTop2 = string.format("2. %s  %s  %.0f%%",
+        tostring(tm[2] and tm[2].uci or "?"),
+        tostring(tm[2] and tm[2].classification or ""),
+        (tm[2] and (tm[2].probability or 0) or 0) * 100)
+    State.status.maiaTop3 = string.format("3. %s  %s  %.0f%%",
+        tostring(tm[3] and tm[3].uci or "?"),
+        tostring(tm[3] and tm[3].classification or ""),
+        (tm[3] and (tm[3].probability or 0) or 0) * 100)
+    if tm[1] and tm[1].tactical_tags and #tm[1].tactical_tags > 0 then
+        State.status.maiaTags = "Tags: " .. table.concat(tm[1].tactical_tags, ", ")
+    end
+end
+
+local function requestAnalysis(fen, session, ourTurn)
+    State.analyzing = fen
+    State.gen = State.gen + 1
+    local myGen = State.gen
+    local useMaia = Config.EngineMode == "maia3"
+
+    State.status.engine = useMaia and "Maia 3: thinking…" or "Stockfish: thinking…"
+    if State.updateStatus then State.updateStatus() end
+
+    task.spawn(function()
+        local uci, source, meta = getBestMove(fen, session, useMaia)
+        if myGen ~= State.gen then return end
+        if State.fen ~= fen then return end
+        if State.analyzing == fen then State.analyzing = nil end
+
+        if not uci then
+            State.status.engine = "Engine: unreachable"
+            if State.updateStatus then State.updateStatus() end
+            return
+        end
+
+        local from, to, promo = uciToIndexes(State.Engine, uci)
+        if not from or not to then
+            State.status.engine = "Engine: bad move " .. tostring(uci)
+            if State.updateStatus then State.updateStatus() end
+            return
+        end
+
+        State.best = {
+            from = from, to = to, promo = promo,
+            uci = uci, fen = fen, source = source, meta = meta,
+        }
+
+        local evalText, evalNum = "?", 0
+        if meta then
+            if meta.mate then
+                evalText = "mate " .. tostring(meta.mate)
+                evalNum = meta.mate > 0 and 10 or -10
+            elseif meta.win_probability then
+                evalText = string.format("win %.0f%%", meta.win_probability * 100)
+                evalNum = (meta.win_probability - 0.5) * 10
+                State.status.maiaWin = string.format("Win probability: %.1f%%", meta.win_probability * 100)
+            elseif meta.eval then
+                evalText = string.format("%+.2f", meta.eval)
+                evalNum = meta.eval
+            elseif meta.score then
+                evalText = string.format("%+.2f", meta.score)
+                evalNum = meta.score
+            end
+        end
+
+        State.status.best = "Best: " .. uci .. "  " .. evalText
+        State.status.evalText = "Eval: " .. evalText
+        State.status.eval = evalNum
+        State.status.engine = "Engine: " .. tostring(source)
+            .. (useMaia and (" · Maia ELO " .. Config.MaiaElo) or "")
+        State.status.engineMode = "Mode: " .. Config.EngineMode
+        State.maiaOnline = (source == "maia3") and true or (source == "stockfish-api" and false or State.maiaOnline)
+
+        if meta and meta.top_moves then
+            setMaiaMeta(meta)
+        end
+
+        table.insert(State.moveHistory, uci)
+        if #State.moveHistory > 8 then table.remove(State.moveHistory, 1) end
+        State.status.history = "History: " .. table.concat(State.moveHistory, " ")
+
+        if State.updateStatus then State.updateStatus() end
+
+        -- ARROWS
+        if Config.ShowHint and ourTurn then
+            drawArrow(from, to, ARROW_KEYS.best, State.arrowColor, Config.ArrowAlpha, uci)
+
+            -- 2nd / 3rd from Maia top_moves
+            if useMaia and meta and meta.top_moves then
+                local colors = { State.arrowColor, Config.ArrowColor2, Config.ArrowColor3 }
+                local keys = { ARROW_KEYS.best, ARROW_KEYS.second, ARROW_KEYS.third }
+                for i = 1, math.min(3, #meta.top_moves) do
+                    local tm = meta.top_moves[i]
+                    local m = cleanUci(tm and tm.uci)
+                    if m then
+                        local f2, t2 = uciToIndexes(State.Engine, m)
+                        if f2 and t2 then
+                            if (i == 2 and not Config.ShowSecond) or (i == 3 and not Config.ShowThird) then
+                                -- skip
+                            else
+                                drawArrow(f2, t2, keys[i], colors[i], Config.ArrowAlpha * (i == 1 and 1 or 0.6), m)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Opponent reply
+        if Config.ShowOppReply and ourTurn and meta and meta.top_moves and meta.top_moves[2] then
+            local reply = cleanUci(meta.top_moves[2].uci)
+            if reply then
+                local rf, rt = uciToIndexes(State.Engine, reply)
+                if rf and rt then
+                    drawArrow(rf, rt, ARROW_KEYS.opp, Config.OppColor, 0.22, reply)
+                end
+            end
+        end
+
+        -- Tactical vision (Maia)
+        if Config.ShowThreats and useMaia and State.threatsFen ~= fen then
+            task.spawn(function()
+                local color = session and session.myColor == -1 and "black" or "white"
+                local t = maiaTacticalVision(fen, Config.MaiaElo, color, 5)
+                if t and State.fen == fen then
+                    State.threats = t
+                    State.threatsFen = fen
+                    local pos = t.position or {}
+                    local alertCount = t.tactical_alerts and #t.tactical_alerts or 0
+                    State.status.threat = string.format("Threats: %d · danger %s", alertCount, tostring(pos.danger_level or "?"))
+                    State.status.maiaDanger = "Danger: " .. tostring(pos.danger_level or "?")
+                    if State.updateStatus then State.updateStatus() end
+                end
+            end)
+        end
+    end)
+end
+
+local function tryAutoPlay(fen, session)
+    if State.autoBusy then return end
+    if not Config.AutoPlay then return end
+    if not State.best or State.best.fen ~= fen then return end
+    if not canPlay(session) then return end
+    if not isOurTurn(session, fen) then return end
+
+    State.autoBusy = true
+    local best = State.best
+
+    task.spawn(function()
+        local delay = Config.MinDelay
+            + math.random() * math.max(0, Config.MaxDelay - Config.MinDelay)
+        task.wait(delay)
+
+        if not Config.AutoPlay or State.fen ~= fen then
+            State.autoBusy = false
+            return
+        end
+
+        local App = State.App
+        local ok = pcall(function()
+            local moveObj = session.engine:moveFromUci(best.uci)
+            if moveObj and type(App.commitMove) == "function" then
+                App.commitMove(session, moveObj)
+            elseif type(App.onBoardMove) == "function" then
+                App.onBoardMove(best.from, best.to, best.promo)
+            end
+        end)
+        if not ok then
+            pcall(function()
+                App.onBoardMove(best.from, best.to, best.promo, false)
+            end)
+        end
+
+        task.wait(0.45)
+        State.autoBusy = false
+        State.lastFen = nil
+        State.best = nil
+        State.analyzing = nil
+        clearArrow()
+    end)
+end
+
+--=====================================================================
+-- MAIN LOOP
+--=====================================================================
+local function startLoop()
+    task.spawn(function()
+        while true do
+            task.wait(0.30)
+
+            local App, Engine, Vortex = loadModules()
+            if not App or not Engine then
+                State.status.session = "Session: game modules not found"
+                State.status.engine = "Engine: waiting"
+                if State.updateStatus then State.updateStatus() end
+                continue
+            end
+
+            local session = App.session
+            State.session = session
+
+            if not session then
+                State.fen = nil
+                State.best = nil
+                clearArrow()
+                State.status.session = "Session: no active game"
+                State.status.turn = "Turn: —"
+                State.status.best = "Best: —"
+                if State.updateStatus then State.updateStatus() end
+                continue
+            end
+
+            if session.over then
+                State.fen = nil
+                State.best = nil
+                clearArrow()
+                State.status.session = "Session: game over"
+                State.status.turn = "Turn: —"
+                State.status.best = "Best: —"
+                if State.updateStatus then State.updateStatus() end
+                continue
+            end
+
+            local okFen, fen = pcall(function() return session.engine:getFen() end)
+            if not okFen or type(fen) ~= "string" or #fen < 10 then
+                State.status.session = "Session: FEN unavailable"
+                if State.updateStatus then State.updateStatus() end
+                continue
+            end
+            State.fen = fen
+
+            local kind = tostring(session.kind or "?")
+            local color = session.myColor == 1 and "White"
+                or session.myColor == -1 and "Black" or "Spectator"
+            State.status.session = "Session: " .. kind .. " · " .. color
+
+            local reviewing = session.viewPly and session.ucis
+                and session.viewPly ~= #session.ucis
+            if reviewing then
+                clearArrow()
+                State.status.turn = "Turn: reviewing history"
+                if State.updateStatus then State.updateStatus() end
+                continue
+            end
+
+            local ourTurn = isOurTurn(session, fen)
+            State.status.turn = "Turn: " .. (ourTurn and "YOURS" or "opponent")
+            if State.updateStatus then State.updateStatus() end
+
+            local shouldAnalyze = Config.Enabled and (ourTurn or Config.AnalyzeOppTurn)
+
+            if fen ~= State.lastFen then
+                State.lastFen = fen
+                State.best = nil
+                State.analyzing = nil
+                clearArrow()
+
+                if shouldAnalyze then
+                    requestAnalysis(fen, session, ourTurn)
+                end
+            end
+
+            if not Config.Enabled then
+                State.status.engine = "Engine: disabled"
+                if State.updateStatus then State.updateStatus() end
+                clearArrow()
+                continue
+            end
+
+            if not ourTurn and not Config.AnalyzeOppTurn then
+                clearArrow()
+                continue
+            end
+
+            if not State.best and State.analyzing ~= fen and shouldAnalyze then
+                requestAnalysis(fen, session, ourTurn)
+            end
+
+            if State.best and State.best.fen == fen then
+                if Config.ShowHint and ourTurn then
+                    drawArrow(State.best.from, State.best.to, ARROW_KEYS.best,
+                        State.arrowColor, Config.ArrowAlpha, State.best.uci)
+                end
+                tryAutoPlay(fen, session)
+            end
+        end
+    end)
+end
+
+--=====================================================================
+-- INIT
+--=====================================================================
+local function showInitError(msg)
+    if not PlayerGui then return end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "HamzaError"
+    gui.DisplayOrder = 2147483647
+    gui.Parent = PlayerGui
+    local f = Instance.new("Frame")
+    f.Size = UDim2.fromScale(0.8, 0.22)
+    f.Position = UDim2.fromScale(0.1, 0.4)
+    f.BackgroundColor3 = Color3.fromRGB(30, 0, 0)
+    f.Parent = gui
+    corner(f, 10)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.fromScale(1, 1)
+    l.BackgroundTransparency = 1
+    l.TextColor3 = Color3.fromRGB(255, 100, 100)
+    l.Font = Enum.Font.Code
+    l.TextSize = 12
+    l.TextWrapped = true
+    l.Text = "HAMZA TS init error:\n" .. tostring(msg)
+    l.Parent = f
+end
+
+genv.__HamzaCleanup = function()
+    for _, c in ipairs(liveConns) do
+        pcall(function() c:Disconnect() end)
+    end
+    liveConns = {}
+    clearArrow()
+    for _, g in pairs(State.guiRefs) do
+        if g and g.Parent then g:Destroy() end
+    end
+    State.guiRefs = {}
+    for _, name in ipairs({ "HamzaLoading", "HamzaMenu", "HamzaError", "HamzaArrows" }) do
+        local g = PlayerGui and PlayerGui:FindFirstChild(name)
+        if g then g:Destroy() end
+    end
+    State.gen = State.gen + 1
+end
+
+-- 1. Loading in background (non-blocking)
+task.spawn(function()
+    pcall(showLoading)
+end)
+
+-- 2. Build menu after a short yield; report errors visibly
+task.spawn(function()
+    task.wait(0.12)
+    local okMenu, menuErr = pcall(buildMenu)
+    if not okMenu then
+        warn("[Hamza TS] menu error:", menuErr)
+        showInitError(menuErr)
+    end
+end)
+
+-- 3. Main loop
+startLoop()
+
+-- 4. Watchdog: never leave the loading screen hanging
+task.delay(3.5, function()
+    if not State.loadingDone then
+        State.loadingDone = true
+        local g = PlayerGui and PlayerGui:FindFirstChild("HamzaLoading")
+        if g then g:Destroy() end
+        if not (State.guiRefs.menu and State.guiRefs.menu.Parent) then
+            local okMenu, menuErr = pcall(buildMenu)
+            if not okMenu then showInitError(menuErr) end
+        end
+    end
+end)
